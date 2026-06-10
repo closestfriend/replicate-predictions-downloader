@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.9] - 2026-06-10
+
+### Fixed
+- Per-model status counts in the metadata export were broken (`successful` always 0, `succeeded: NaN`); stats are now keyed by real API status values (`succeeded`/`failed`/`canceled`/etc.)
+- API errors (invalid token, rate limit, server errors) now fail loudly with status and detail instead of being silently reported as "No predictions found!"
+- `--last-run` state is no longer saved when a fetch ends early due to an error, so interrupted runs can't silently skip predictions on the next incremental download; the watermark is now the fetch start time rather than end-of-run
+- LICENSE copyright holder restored in the published package (the 2.0.8 publish shipped without it)
+
+### Changed
+- Date filtering now uses Replicate's documented `created_after`/`created_before` query parameters, so filtering happens server-side (the client-side filter remains as a safety net)
+- Authentication uses the documented `Authorization: Bearer` scheme (was the legacy `Token` scheme)
+- README documents Replicate's actual data retention policy: API predictions are removed after one hour by default; web predictions are kept indefinitely
+- Author credit updated to Hunter Shokrian
+
+### Added
+- Test suite (`npm test`, zero new dependencies via `node:test`) covering metadata stats, date filter params, auth/error handling, and incremental-state safety
+
 ## [2.0.8] - 2026-02-04
 
 ### Fixed

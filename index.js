@@ -19,7 +19,7 @@ const REPLICATE_API_TOKEN = process.env.REPLICATE_API_TOKEN;
 
 // Configuration
 const CONFIG = {
-    requestDelay: 200, // ms between requests (adjust for your CPU)
+    requestDelay: 200, // ms between API requests (rate-limit courtesy; list endpoints allow 3000 req/min)
     downloadDelay: 100, // ms between downloads
     maxPromptLength: 50, // chars for filename
     createZips: true,
@@ -119,7 +119,8 @@ class ReplicateDownloader {
         return date.toISOString();
     }
 
-    // Get date filter parameters for API (server may ignore these)
+    // Get date filter parameters for the API (created_after/created_before per
+    // https://replicate.com/docs/reference/http; client-side filter remains as a safety net)
     getDateFilterParams() {
         const params = new URLSearchParams();
         
@@ -140,12 +141,12 @@ class ReplicateDownloader {
             const parsedSince = this.parseDate(sinceDate);
             // Add a small buffer to avoid edge cases
             const sinceBuffer = new Date(new Date(parsedSince).getTime() - 1000);
-            params.append('created_at.gte', sinceBuffer.toISOString());
+            params.append('created_after', sinceBuffer.toISOString());
         }
-        
+
         if (this.dateFilters.until) {
             const parsedUntil = this.parseDate(this.dateFilters.until);
-            params.append('created_at.lte', parsedUntil);
+            params.append('created_before', new Date(parsedUntil).toISOString());
         }
         
         return params.toString();
@@ -175,26 +176,28 @@ class ReplicateDownloader {
 
     // Make authenticated request to Replicate API
     async makeRequest(url) {
-        return new Promise((resolve, reject) => {
-            const options = {
-                headers: {
-                    'Authorization': `Token ${this.apiToken}`,
-                    'User-Agent': 'ReplicateDownloader/2.0'
-                }
-            };
-
-            https.get(url, options, (res) => {
-                let data = '';
-                res.on('data', (chunk) => data += chunk);
-                res.on('end', () => {
-                    try {
-                        resolve(JSON.parse(data));
-                    } catch (e) {
-                        reject(new Error(`Failed to parse JSON: ${e.message}`));
-                    }
-                });
-            }).on('error', reject);
+        const response = await fetch(url, {
+            headers: {
+                'Authorization': `Bearer ${this.apiToken}`,
+                'User-Agent': `ReplicateDownloader/${packageJson.version}`
+            }
         });
+
+        const body = await response.text();
+
+        if (!response.ok) {
+            let detail = body;
+            try {
+                detail = JSON.parse(body).detail || body;
+            } catch { /* keep raw body */ }
+            throw new Error(`Replicate API error ${response.status}: ${detail}`);
+        }
+
+        try {
+            return JSON.parse(body);
+        } catch (e) {
+            throw new Error(`Failed to parse JSON: ${e.message}`);
+        }
     }
 
     // Sanitize filename
@@ -284,11 +287,11 @@ class ReplicateDownloader {
         let nextUrl = `${this.baseUrl}/predictions`;
         let page = 1;
 
-        // Apply date filtering (server may ignore these; we also filter client-side)
+        // Apply server-side date filtering (also re-checked client-side as a safety net)
         const dateParams = this.getDateFilterParams();
         if (dateParams) {
             nextUrl += `?${dateParams}`;
-            console.log('Applying date filters (server or client-side):', dateParams);
+            console.log('Applying date filters:', dateParams);
         }
 
         // Client-side bounds
@@ -298,6 +301,11 @@ class ReplicateDownloader {
         }
 
         console.log('Starting to fetch predictions...');
+
+        // Watermark for --last-run: anything created after this moment is the
+        // next run's responsibility, so it's the safe value to record.
+        this.fetchStartTime = new Date().toISOString();
+        this.fetchComplete = false;
 
         while (nextUrl) {
             console.log(`Fetching page ${page}...`);
@@ -324,7 +332,7 @@ class ReplicateDownloader {
                 // Handle pagination with date filters
                 if (response.next) {
                     // Ensure date filters are preserved in next URL
-                    if (dateParams && !response.next.includes('created_at')) {
+                    if (dateParams && !response.next.includes('created_')) {
                         const separator = response.next.includes('?') ? '&' : '?';
                         nextUrl = `${response.next}${separator}${dateParams}`;
                     } else {
@@ -341,7 +349,12 @@ class ReplicateDownloader {
 
             } catch (error) {
                 console.error(`Error fetching page ${page}:`, error.message);
+                console.error('Fetch is incomplete; continuing with what was retrieved, but last-run state will NOT be saved.');
                 break;
+            }
+
+            if (!nextUrl) {
+                this.fetchComplete = true;
             }
         }
 
@@ -364,28 +377,24 @@ class ReplicateDownloader {
         return this.allPredictions;
     }
 
-    // Save enhanced metadata
-    async saveEnhancedMetadata() {
-        const timestamp = new Date().toISOString().split('T')[0];
-        const filename = `replicate_metadata_${timestamp}.json`;
-        
-        // Organize metadata by model
+    // Build metadata object organized by model
+    buildMetadata() {
         const byModel = {};
         const modelStats = {};
-        
+
         this.allPredictions.forEach(prediction => {
             const modelName = this.extractModelName(prediction);
-            
+
             if (!byModel[modelName]) {
                 byModel[modelName] = [];
                 modelStats[modelName] = {
                     total: 0,
-                    successful: 0,
+                    succeeded: 0,
                     failed: 0,
                     canceled: 0
                 };
             }
-            
+
             byModel[modelName].push({
                 id: prediction.id,
                 created_at: prediction.created_at,
@@ -395,18 +404,25 @@ class ReplicateDownloader {
                 has_output: !!prediction.output,
                 urls: prediction.urls
             });
-            
+
             modelStats[modelName].total++;
-            modelStats[modelName][prediction.status]++;
+            modelStats[modelName][prediction.status] = (modelStats[modelName][prediction.status] || 0) + 1;
         });
 
-        const metadata = {
+        return {
             exported_at: new Date().toISOString(),
             total_predictions: this.allPredictions.length,
             model_stats: modelStats,
             predictions_by_model: byModel,
             raw_predictions: this.allPredictions // Full data for reference
         };
+    }
+
+    // Save enhanced metadata
+    async saveEnhancedMetadata() {
+        const timestamp = new Date().toISOString().split('T')[0];
+        const filename = `replicate_metadata_${timestamp}.json`;
+        const metadata = this.buildMetadata();
 
         fs.writeFileSync(filename, JSON.stringify(metadata, null, 2));
         console.log(`Saved enhanced metadata to: ${filename}`);
@@ -558,7 +574,12 @@ class ReplicateDownloader {
             await this.fetchAllPredictions();
 
             if (this.allPredictions.length === 0) {
-                console.log('No predictions found!');
+                if (!this.fetchComplete) {
+                    console.error('❌ Could not fetch predictions — see the error above.');
+                    process.exitCode = 1;
+                } else {
+                    console.log('No predictions found!');
+                }
                 return;
             }
 
@@ -595,15 +616,18 @@ class ReplicateDownloader {
             console.log(`  ❌ Failed: ${failed}`);
             console.log(`  ⏹️  Canceled: ${canceled}`);
 
-            // Save state for future runs
-            if (successful > 0) {
+            // Save state for future runs — only when the fetch completed, so an
+            // interrupted run can't silently skip predictions on the next --last-run
+            if (this.fetchComplete && successful > 0) {
                 const state = {
-                    lastSuccessfulRun: new Date().toISOString(),
+                    lastSuccessfulRun: this.fetchStartTime,
                     totalPredictions: this.allPredictions.length,
                     successfulPredictions: successful
                 };
                 this.saveState(state);
                 console.log('\n💾 State saved for future incremental downloads');
+            } else if (!this.fetchComplete) {
+                console.log('\n⚠️  Fetch was incomplete — last-run state not updated. Re-run to retry.');
             }
 
         } catch (error) {
