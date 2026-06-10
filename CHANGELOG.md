@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.8] - 2026-02-04
+
+### Fixed
+- Main module check now works when invoked via relative paths
+
+## [2.0.7] - 2025-12-17
+
+### Changed
+- LICENSE copyright holder updated to closestfriend
+
+### Security
+- Fixed dependency vulnerabilities (glob, js-yaml)
+
+## [2.0.6] - 2025-10-05
+
+### Changed
+- Updated archiver to v7.0.1 to fix deprecated dependency warnings
+
+## [2.0.5] - 2025-10-05
+
+### Fixed
+- Version display now reads from package.json dynamically
+
+## [2.0.4] - 2025-10-04
+
+### Added
+- CLI `bin` mappings (`replicate-downloader`, `replicate-predictions-downloader`) with shebang, so the tool works via `npx` and global install
+
+### Changed
+- Clarified installation methods and usage instructions in README
+
 ## [2.0.3] - 2025-09-08
 
 ### Added

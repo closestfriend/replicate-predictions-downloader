@@ -14,3 +14,5 @@ replicate_metadata_*.json
 # OS files
 .DS_Store
 Thumbs.db 
+# Packed tarballs (npm pack output)
+*.tgz
