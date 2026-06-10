@@ -44,7 +44,12 @@ Replicate only stores your predictions temporarily. This tool helps you preserve
 
 ## Background
 
-Replicate deletes predictions after 30 days. If you've been experimenting with models and want to keep your outputs - for portfolios, research, or just because you like them - you need to download them yourself. This tool does that, with some organization thrown in so you can actually find things later.
+Replicate doesn't keep your prediction data forever. Per their [data retention policy](https://replicate.com/docs/topics/predictions/data-retention):
+
+- **API predictions**: input parameters, output values, output files, and logs are automatically removed **after one hour**, by default
+- **Web predictions** (created on replicate.com): kept indefinitely, but output files still need downloading if you want local copies
+
+If you've been experimenting with models and want to keep your outputs - for portfolios, research, or just because you like them - you need to download them yourself. This tool does that, with some organization thrown in so you can actually find things later.
 
 ## Setup
 
