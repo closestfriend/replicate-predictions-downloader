@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import fs from 'fs';
 import path from 'path';
-import https from 'https';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { fileURLToPath } from 'url';
 import archiver from 'archiver';
 import { Command } from 'commander';
@@ -20,7 +21,7 @@ const REPLICATE_API_TOKEN = process.env.REPLICATE_API_TOKEN;
 // Configuration
 const CONFIG = {
     requestDelay: 200, // ms between API requests (rate-limit courtesy; list endpoints allow 3000 req/min)
-    downloadDelay: 100, // ms between downloads
+    downloadConcurrency: 4, // simultaneous file downloads
     maxPromptLength: 50, // chars for filename
     createZips: true,
     enhancedMetadata: true
@@ -43,6 +44,9 @@ class ReplicateDownloader {
             until: options.until || null,
             lastRun: options.lastRun || false
         };
+
+        // Optional source filter: 'web' or 'api'
+        this.source = options.source || null;
         
         this.stateFile = '.replicate-downloader-state.json';
     }
@@ -148,7 +152,11 @@ class ReplicateDownloader {
             const parsedUntil = this.parseDate(this.dateFilters.until);
             params.append('created_before', new Date(parsedUntil).toISOString());
         }
-        
+
+        if (this.source) {
+            params.append('source', this.source);
+        }
+
         return params.toString();
     }
 
@@ -249,37 +257,79 @@ class ReplicateDownloader {
         return 'no-prompt';
     }
 
-    // Generate enhanced filename
-    generateFilename(prediction, fileIndex, extension) {
+    // Extract a plausible file extension from a URL, or null if there isn't one
+    extensionFromUrl(url) {
+        try {
+            const segment = new URL(url).pathname.split('/').pop();
+            const dot = segment.lastIndexOf('.');
+            if (dot === -1) return null;
+            const ext = segment.slice(dot + 1).toLowerCase();
+            return /^[a-z0-9]{1,5}$/.test(ext) && /[a-z]/.test(ext) ? ext : null;
+        } catch {
+            return null;
+        }
+    }
+
+    // Collect downloadable URLs from any output shape (string, array, nested objects)
+    extractOutputUrls(prediction) {
+        const urls = [];
+        const collect = (value) => {
+            if (typeof value === 'string') {
+                if (value.startsWith('http')) urls.push(value);
+            } else if (Array.isArray(value)) {
+                value.forEach(collect);
+            } else if (value && typeof value === 'object') {
+                Object.values(value).forEach(collect);
+            }
+        };
+        collect(prediction.output);
+        return urls;
+    }
+
+    // Generate enhanced base filename (extension is added at download time)
+    generateFilename(prediction, fileIndex) {
         const date = new Date(prediction.created_at).toISOString().split('T')[0];
         const modelName = this.extractModelName(prediction);
         const promptInfo = this.extractPromptInfo(prediction);
         const predictionId = prediction.id.substring(0, 8); // Short ID
-        
+
         const suffix = fileIndex > 0 ? `_${fileIndex + 1}` : '';
-        return `${date}_${modelName}_${promptInfo}_${predictionId}${suffix}.${extension}`;
+        return `${date}_${modelName}_${promptInfo}_${predictionId}${suffix}`;
     }
 
-    // Download a file from URL
-    async downloadFile(url, filepath) {
-        return new Promise((resolve, reject) => {
-            const file = fs.createWriteStream(filepath);
-            https.get(url, (response) => {
-                const contentLength = parseInt(response.headers['content-length'] || '0');
-                
-                response.pipe(file);
-                file.on('finish', () => {
-                    file.close();
-                    resolve({
-                        filepath,
-                        size: contentLength
-                    });
-                });
-            }).on('error', (err) => {
-                fs.unlink(filepath, () => {}); // Delete incomplete file
-                reject(err);
-            });
-        });
+    // Map a Content-Type header to a file extension, or null if unknown
+    extensionFromContentType(contentType) {
+        if (!contentType) return null;
+        const subtype = (contentType.split(';')[0].trim().split('/')[1] || '').toLowerCase();
+        const special = { jpeg: 'jpg', mpeg: 'mp3', plain: 'txt', 'svg+xml': 'svg', 'octet-stream': null };
+        if (subtype in special) return special[subtype];
+        return /^[a-z0-9]{1,5}$/.test(subtype) ? subtype : null;
+    }
+
+    // Download a file, following redirects; extension comes from the URL or Content-Type
+    async downloadFile(url, dir, baseName) {
+        const response = await fetch(url);
+        if (!response.ok) {
+            throw new Error(`Download failed with HTTP ${response.status}: ${url}`);
+        }
+
+        const extension = this.extensionFromUrl(url)
+            || this.extensionFromContentType(response.headers.get('content-type'))
+            || 'bin';
+        const filepath = path.join(dir, `${baseName}.${extension}`);
+
+        const body = Readable.fromWeb(response.body);
+        let size = 0;
+        body.on('data', chunk => { size += chunk.length; });
+
+        try {
+            await pipeline(body, fs.createWriteStream(filepath));
+        } catch (err) {
+            fs.unlink(filepath, () => {}); // Delete incomplete file
+            throw err;
+        }
+
+        return { filepath, size };
     }
 
     // Fetch all predictions with pagination and date filtering
@@ -472,69 +522,51 @@ class ReplicateDownloader {
 
         console.log(`Processing ${successfulPredictions.length} successful predictions...`);
 
-        for (let i = 0; i < successfulPredictions.length; i++) {
-            const prediction = successfulPredictions[i];
+        // Build a flat job list: one entry per downloadable output file
+        const jobs = [];
+        for (const prediction of successfulPredictions) {
             const modelName = this.extractModelName(prediction);
-            
-            // Create model directory
             const modelDir = path.join(baseDir, 'by-model', modelName);
             if (!fs.existsSync(modelDir)) {
                 fs.mkdirSync(modelDir, { recursive: true });
             }
             modelDirs.add(modelDir);
 
-            console.log(`[${i + 1}/${successfulPredictions.length}] Processing ${modelName} prediction ${prediction.id.substring(0, 8)}...`);
-
-            try {
-                // Extract output URLs
-                let outputs = [];
-                
-                if (Array.isArray(prediction.output)) {
-                    outputs = prediction.output;
-                } else if (typeof prediction.output === 'string' && prediction.output.startsWith('http')) {
-                    outputs = [prediction.output];
-                } else if (prediction.output && typeof prediction.output === 'object') {
-                    outputs = Object.values(prediction.output).filter(val => 
-                        typeof val === 'string' && val.startsWith('http')
-                    );
-                }
-
-                // Download each output file
-                for (let j = 0; j < outputs.length; j++) {
-                    const url = outputs[j];
-                    if (url && url.startsWith('http')) {
-                        try {
-                            const extension = url.split('.').pop().split('?')[0] || 'bin';
-                            const filename = this.generateFilename(prediction, j, extension);
-                            const filepath = path.join(modelDir, filename);
-                            
-                            const result = await this.downloadFile(url, filepath);
-                            totalDownloaded++;
-                            this.downloadStats.totalFiles++;
-                            this.downloadStats.totalSize += result.size;
-                            
-                            if (!this.downloadStats.byModel[modelName]) {
-                                this.downloadStats.byModel[modelName] = { files: 0, size: 0 };
-                            }
-                            this.downloadStats.byModel[modelName].files++;
-                            this.downloadStats.byModel[modelName].size += result.size;
-                            
-                            console.log(`  ✓ ${filename}`);
-                        } catch (downloadError) {
-                            console.error(`  ✗ Failed to download: ${downloadError.message}`);
-                            totalErrors++;
-                        }
-                    }
-                }
-
-                // Delay between predictions
-                await new Promise(resolve => setTimeout(resolve, CONFIG.downloadDelay));
-
-            } catch (error) {
-                console.error(`Error processing prediction ${prediction.id}:`, error.message);
-                totalErrors++;
-            }
+            this.extractOutputUrls(prediction).forEach((url, fileIndex) => {
+                jobs.push({ url, prediction, modelName, modelDir, fileIndex });
+            });
         }
+
+        console.log(`Downloading ${jobs.length} files (concurrency: ${CONFIG.downloadConcurrency})...`);
+
+        let nextJob = 0;
+        let completed = 0;
+        const worker = async () => {
+            while (nextJob < jobs.length) {
+                const job = jobs[nextJob++];
+                try {
+                    const baseName = this.generateFilename(job.prediction, job.fileIndex);
+                    const result = await this.downloadFile(job.url, job.modelDir, baseName);
+                    totalDownloaded++;
+                    this.downloadStats.totalFiles++;
+                    this.downloadStats.totalSize += result.size;
+
+                    if (!this.downloadStats.byModel[job.modelName]) {
+                        this.downloadStats.byModel[job.modelName] = { files: 0, size: 0 };
+                    }
+                    this.downloadStats.byModel[job.modelName].files++;
+                    this.downloadStats.byModel[job.modelName].size += result.size;
+
+                    completed++;
+                    console.log(`  [${completed}/${jobs.length}] ✓ ${path.basename(result.filepath)}`);
+                } catch (downloadError) {
+                    completed++;
+                    console.error(`  [${completed}/${jobs.length}] ✗ ${job.url}: ${downloadError.message}`);
+                    totalErrors++;
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(CONFIG.downloadConcurrency, jobs.length) }, worker));
 
         // Create ZIP files for each model if enabled
         if (CONFIG.createZips) {
@@ -646,6 +678,7 @@ program
     .option('-s, --since <date>', 'Download predictions created since this date (ISO format, e.g., "2024-01-15" or "2 days ago")')
     .option('-u, --until <date>', 'Download predictions created until this date (ISO format)')
     .option('-l, --last-run', 'Download only predictions created since the last successful run')
+    .option('--source <source>', 'Only predictions created via "web" or "api" (note: API prediction data is deleted by Replicate after ~1 hour)')
     .option('--all', 'Download all predictions (default behavior)')
     .parse();
 
@@ -690,6 +723,16 @@ async function main() {
     if (options.lastRun) {
         downloaderOptions.lastRun = true;
         console.log('🔄 Using incremental download (since last run)');
+    }
+
+    if (options.source) {
+        if (!['web', 'api'].includes(options.source)) {
+            console.error(`❌ Invalid --source "${options.source}" — must be "web" or "api"`);
+            process.exitCode = 1;
+            return;
+        }
+        downloaderOptions.source = options.source;
+        console.log(`🔎 Filtering predictions by source: ${options.source}`);
     }
 
     const downloader = new ReplicateDownloader(REPLICATE_API_TOKEN, downloaderOptions);

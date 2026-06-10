@@ -51,6 +51,54 @@ test('getDateFilterParams uses documented created_after/created_before params', 
   assert.equal(params.get('created_at.lte'), null, 'legacy undocumented param should be gone');
 });
 
+test('extractOutputUrls collects URLs from all common output shapes', () => {
+  const d = new ReplicateDownloader('test-token');
+  const cases = [
+    // [output, expected urls]
+    ['https://example.com/a.png', ['https://example.com/a.png']],
+    [['https://example.com/a.png', 'https://example.com/b.png'], ['https://example.com/a.png', 'https://example.com/b.png']],
+    [{ image: 'https://example.com/a.png' }, ['https://example.com/a.png']],
+    // The shape 2.0.x silently skipped: arrays nested inside objects
+    [{ images: ['https://example.com/a.png', 'https://example.com/b.png'] }, ['https://example.com/a.png', 'https://example.com/b.png']],
+    // Deeper nesting
+    [{ result: { files: ['https://example.com/a.png'] } }, ['https://example.com/a.png']],
+    // Non-URL strings and other values are ignored
+    [{ text: 'just some text', count: 3, url: 'https://example.com/a.png' }, ['https://example.com/a.png']],
+    ['plain text output', []],
+    [null, []],
+  ];
+
+  for (const [output, expected] of cases) {
+    assert.deepEqual(
+      d.extractOutputUrls({ output }),
+      expected,
+      `output shape ${JSON.stringify(output)} should yield ${JSON.stringify(expected)}`
+    );
+  }
+});
+
+test('extensionFromUrl extracts sane extensions and rejects garbage', () => {
+  const d = new ReplicateDownloader('test-token');
+  assert.equal(d.extensionFromUrl('https://replicate.delivery/pbxt/abc/out.png'), 'png');
+  assert.equal(d.extensionFromUrl('https://replicate.delivery/pbxt/abc/out.png?expires=123'), 'png');
+  assert.equal(d.extensionFromUrl('https://replicate.delivery/pbxt/abc/out.WEBP'), 'webp');
+  // No extension: must NOT return hostname/path garbage like "delivery/pbxt/abc123"
+  assert.equal(d.extensionFromUrl('https://replicate.delivery/pbxt/abc123'), null);
+  // Dot in path but absurd "extension"
+  assert.equal(d.extensionFromUrl('https://example.com/v1.2/file_without_ext'), null);
+});
+
+test('source option adds the documented source query param', () => {
+  const web = new ReplicateDownloader('test-token', { source: 'web' });
+  assert.equal(new URLSearchParams(web.getDateFilterParams()).get('source'), 'web');
+
+  const api = new ReplicateDownloader('test-token', { source: 'api' });
+  assert.equal(new URLSearchParams(api.getDateFilterParams()).get('source'), 'api');
+
+  const none = new ReplicateDownloader('test-token');
+  assert.equal(new URLSearchParams(none.getDateFilterParams()).get('source'), null);
+});
+
 test('makeRequest authenticates with the documented Bearer scheme', async () => {
   let receivedAuth = null;
   const { server, url } = await startServer((req, res) => {
@@ -85,6 +133,65 @@ test('makeRequest throws on HTTP errors instead of returning the error body', as
         return true;
       }
     );
+  } finally {
+    server.close();
+  }
+});
+
+test('downloadFile rejects on HTTP errors and leaves no file behind', async () => {
+  const { server, url } = await startServer((req, res) => {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ detail: 'gone' }));
+  });
+
+  try {
+    await runInTempDir(async (tmpDir, fs) => {
+      const d = new ReplicateDownloader('test-token');
+      await assert.rejects(() => d.downloadFile(`${url}/missing.png`, '.', 'out'), /404/);
+      assert.deepEqual(fs.readdirSync('.'), [], 'no partial/error file should remain');
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test('downloadFile follows redirects and reports actual bytes written', async () => {
+  const body = 'real file content';
+  const { server, url } = await startServer((req, res) => {
+    if (req.url === '/start.png') {
+      res.writeHead(302, { Location: `${url}/final.png` });
+      res.end();
+    } else {
+      res.writeHead(200, { 'Content-Type': 'image/png' }); // no content-length: chunked
+      res.end(body);
+    }
+  });
+
+  try {
+    await runInTempDir(async (tmpDir, fs) => {
+      const d = new ReplicateDownloader('test-token');
+      const result = await d.downloadFile(`${url}/start.png`, '.', 'out');
+      assert.equal(fs.readFileSync(result.filepath, 'utf8'), body);
+      assert.equal(result.size, Buffer.byteLength(body), 'size should be bytes written, not content-length header');
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test('downloadFile falls back to Content-Type for extensionless URLs', async () => {
+  const { server, url } = await startServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+    res.end('jpeg bytes');
+  });
+
+  try {
+    await runInTempDir(async (tmpDir, fs) => {
+      const d = new ReplicateDownloader('test-token');
+      const result = await d.downloadFile(`${url}/pbxt/abc123noext`, '.', 'out');
+      assert.ok(result.filepath.endsWith('out.jpg'), `expected out.jpg, got ${result.filepath}`);
+      assert.ok(fs.existsSync(result.filepath));
+    });
   } finally {
     server.close();
   }
@@ -155,6 +262,45 @@ test('run() sets a failure exit code when the fetch fails entirely', async () =>
       await d.run();
       assert.equal(process.exitCode, 1, 'a run that fetched nothing due to an error should fail');
       process.exitCode = oldExitCode;
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test('downloads run concurrently with a bounded pool', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const preds = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map(id => predictionFixture(id));
+
+  const { server, url } = await startServer((req, res) => {
+    if (req.url.startsWith('/v1/predictions')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ results: preds, next: null }));
+    } else {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      setTimeout(() => {
+        inFlight--;
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        res.end('png bytes');
+      }, 80);
+    }
+  });
+  preds.forEach((p, i) => { p.output = `${url}/file/${i}.png`; });
+
+  try {
+    await runInTempDir(async (tmpDir, fs) => {
+      const d = new ReplicateDownloader('r8_test_token');
+      d.baseUrl = `${url}/v1`;
+      await d.run();
+
+      assert.ok(maxInFlight > 1, `downloads should overlap, max in-flight was ${maxInFlight}`);
+      assert.ok(maxInFlight <= 4, `pool should be bounded at 4, max in-flight was ${maxInFlight}`);
+
+      const outputDirs = fs.readdirSync('.').filter(f => f.startsWith('replicate_outputs_'));
+      const files = fs.readdirSync(`${outputDirs[0]}/by-model/test-model`);
+      assert.equal(files.filter(f => f.endsWith('.png')).length, 6, 'all 6 outputs should download');
     });
   } finally {
     server.close();

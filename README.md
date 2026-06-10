@@ -156,6 +156,12 @@ node index.js --last-run
 # Download predictions from the last 7 days
 node index.js --since "7 days ago"
 
+# Only predictions made on the replicate.com website (kept indefinitely by Replicate)
+node index.js --source web
+
+# Only API-created predictions (act fast: Replicate deletes their data after ~1 hour)
+node index.js --source api
+
 # Download all predictions (default behavior)
 node index.js --all
 ```
@@ -181,7 +187,7 @@ The tool accepts various date formats:
 
 You can adjust these settings in the CONFIG object:
 - `requestDelay`: Delay between API requests (ms)
-- `downloadDelay`: Delay between downloads (ms)
+- `downloadConcurrency`: Number of simultaneous file downloads
 - `maxPromptLength`: Maximum length for prompt in filenames
 - `createZips`: Whether to create ZIP archives
 - `enhancedMetadata`: Whether to save enhanced metadata
@@ -235,6 +241,7 @@ Options:
   -s, --since <date>     Download predictions created since this date
   -u, --until <date>     Download predictions created until this date
   -l, --last-run         Download only predictions since last successful run
+  --source <source>      Only predictions created via "web" or "api"
   --all                  Download all predictions (default behavior)
   -h, --help             Display help for command
   -V, --version          Display version for command

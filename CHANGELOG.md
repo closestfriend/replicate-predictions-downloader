@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-06-10
+
+### Added
+- `--source web|api` flag to filter predictions by how they were created (web predictions are kept indefinitely by Replicate; API prediction data is deleted after ~1 hour)
+- Concurrent downloads with a bounded pool (`downloadConcurrency`, default 4) — large archives download several times faster
+- Extension fallback via the response `Content-Type` header for extensionless output URLs (no more hostname-garbage extensions)
+
+### Fixed
+- Outputs nested inside objects (e.g. `{images: [...]}`) are now downloaded; previously these predictions silently produced no files
+- Failed downloads (404/403/expired URLs) now error cleanly instead of saving the error response body as the output file
+- Downloads follow redirects
+- Reported file sizes are actual bytes written, not the (often missing) Content-Length header
+
+### Changed
+- Removed the fixed 100ms delay between downloads (replaced by the bounded concurrency pool)
+
 ## [2.0.9] - 2026-06-10
 
 ### Fixed
