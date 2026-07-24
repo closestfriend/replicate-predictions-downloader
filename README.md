@@ -2,6 +2,11 @@
 
 A Node.js script to download and organize all your Replicate predictions, including images, metadata, and other outputs before they expire.
 
+> **Two implementations:** this is the original Node version, published on
+> [npm](https://www.npmjs.com/package/replicate-predictions-downloader). A
+> [Python port](https://github.com/closestfriend/replicate-predictions-downloader-py)
+> covers the same core download/organize flow (install from source; not yet on PyPI).
+
 ![Replicate Downloader Banner](replicate-prediction-banner.png)
 
 <div align="center">
